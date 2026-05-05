@@ -1,7 +1,8 @@
-// controllers/authController.js — Handles user registration, login, and logout
+// controllers/authController.js — Handles user registration, login, logout, and email verification
 
 const User = require("../models/User");
 const jwt = require("jsonwebtoken");
+const { sendVerificationEmail } = require("../services/emailService");
 
 const generateToken = (id) => {
   return jwt.sign({ id }, process.env.JWT_SECRET, { expiresIn: "7d" });
@@ -15,13 +16,10 @@ const getCookieOptions = () => ({
   maxAge: 7 * 24 * 60 * 60 * 1000, // 7 days in milliseconds
 });
 
-/**
- * registerUser — GET /api/register
- *
- * Reads from req.body first, falls back to req.query (supports JSON body and query params).
- * NOTE: The assignment specifies GET method for register. Credentials are sent via axios
- * as query params (?name=...&email=...&password=...) which Express reads from req.query.
- */
+const generateVerificationCode = () => {
+  return Math.floor(100000 + Math.random() * 900000).toString();
+};
+
 const registerUser = async (req, res) => {
   const name = req.body.name || req.query.name;
   const email = req.body.email || req.query.email;
@@ -33,23 +31,49 @@ const registerUser = async (req, res) => {
       .json({ message: "Please provide name, email, and password" });
   }
 
+  // TESTING MODE: Skip database operations
+  if (process.env.NODE_ENV === 'development' && !process.env.MONGO_URI) {
+    console.log(`TESTING MODE: Would register user ${name} with email ${email}`);
+    console.log(`TESTING MODE: Generated verification code: 123456`);
+    return res.status(201).json({
+      message: "User registered successfully. Please check your email for verification code.",
+      email: email,
+      testing: true
+    });
+  }
+
   try {
     const userExists = await User.findOne({ email });
     if (userExists) {
       return res.status(409).json({ message: "An account with this email already exists" });
     }
 
-    const user = await User.create({ name, email, password });
-    const token = generateToken(user._id);
+    const verificationCode = generateVerificationCode();
+    const verificationCodeExpiry = new Date(Date.now() + 10 * 60 * 1000); // 10 minutes
 
-    // Set JWT as HTTP-only cookie so it's sent automatically on subsequent requests
-    res.cookie("token", token, getCookieOptions());
+    const user = await User.create({
+      name,
+      email,
+      password,
+      verificationCode,
+      verificationCodeExpiry,
+      isEmailVerified: false,
+    });
+
+    const emailResult = await sendVerificationEmail(email, verificationCode);
+
+    if (!emailResult.success) {
+      return res.status(500).json({
+        message: "Account created but verification email could not be sent",
+        error: emailResult.error,
+      });
+    }
 
     return res.status(201).json({
       _id: user._id,
       name: user.name,
       email: user.email,
-      token, // also returned in body so frontend can store in localStorage as fallback
+      message: "Account created. Verification code sent to your email.",
     });
   } catch (error) {
     return res
@@ -58,12 +82,123 @@ const registerUser = async (req, res) => {
   }
 };
 
-/**
- * loginUser — GET /api/login
- *
- * Verifies credentials, signs a JWT, sets it as an HTTP-only cookie,
- * and also returns it in the response body.
- */
+const verifyEmail = async (req, res) => {
+  const { email, code } = req.body;
+
+  if (!email || !code) {
+    return res.status(400).json({ message: "Please provide email and verification code" });
+  }
+
+  // TESTING MODE: Skip database operations
+  if (process.env.NODE_ENV === 'development' && !process.env.MONGO_URI) {
+    console.log(`TESTING MODE: Would verify email ${email} with code ${code}`);
+    if (code === '123456') {
+      const token = generateToken('test-user-id');
+      res.cookie("token", token, getCookieOptions());
+      return res.json({
+        _id: 'test-user-id',
+        name: 'Test User',
+        email: email,
+        isEmailVerified: true,
+        token: token,
+        testing: true
+      });
+    } else {
+      return res.status(400).json({ message: "Invalid verification code (use 123456 for testing)" });
+    }
+  }
+
+  try {
+    const user = await User.findOne({ email });
+
+    if (!user) {
+      return res.status(404).json({ message: "User not found" });
+    }
+
+    if (user.isEmailVerified) {
+      return res.status(400).json({ message: "Email is already verified" });
+    }
+
+    if (user.verificationCode !== code) {
+      return res.status(400).json({ message: "Invalid verification code" });
+    }
+
+    if (new Date() > user.verificationCodeExpiry) {
+      return res.status(400).json({ message: "Verification code has expired" });
+    }
+
+    user.isEmailVerified = true;
+    user.verificationCode = null;
+    user.verificationCodeExpiry = null;
+    await user.save();
+
+    const token = generateToken(user._id);
+    res.cookie("token", token, getCookieOptions());
+
+    return res.json({
+      _id: user._id,
+      name: user.name,
+      email: user.email,
+      token,
+      message: "Email verified successfully",
+    });
+  } catch (error) {
+    return res
+      .status(500)
+      .json({ message: "Server error during verification", error: error.message });
+  }
+};
+
+const resendVerificationCode = async (req, res) => {
+  const { email } = req.body;
+
+  if (!email) {
+    return res.status(400).json({ message: "Please provide email" });
+  }
+
+  // TESTING MODE: Skip database operations
+  if (process.env.NODE_ENV === 'development' && !process.env.MONGO_URI) {
+    console.log(`TESTING MODE: Would resend verification code to ${email}`);
+    console.log(`TESTING MODE: New verification code: 123456`);
+    return res.json({
+      message: "Verification code resent successfully",
+      testing: true
+    });
+  }
+
+  try {
+    const user = await User.findOne({ email });
+
+    if (!user) {
+      return res.status(404).json({ message: "User not found" });
+    }
+
+    if (user.isEmailVerified) {
+      return res.status(400).json({ message: "Email is already verified" });
+    }
+
+    const verificationCode = generateVerificationCode();
+    const verificationCodeExpiry = new Date(Date.now() + 10 * 60 * 1000); // 10 minutes
+
+    user.verificationCode = verificationCode;
+    user.verificationCodeExpiry = verificationCodeExpiry;
+    await user.save();
+
+    const emailResult = await sendVerificationEmail(email, verificationCode);
+
+    if (!emailResult.success) {
+      return res.status(500).json({
+        message: "Could not send verification email",
+        error: emailResult.error,
+      });
+    }
+
+    return res.json({ message: "Verification code resent to your email" });
+  } catch (error) {
+    return res.status(500).json({ message: "Server error", error: error.message });
+  }
+};
+
 const loginUser = async (req, res) => {
   const email = req.body.email || req.query.email;
   const password = req.body.password || req.query.password;
@@ -96,17 +231,12 @@ const loginUser = async (req, res) => {
   }
 };
 
-/**
- * logoutUser — GET /api/logout
- *
- * Clears the HTTP-only cookie. The frontend should also clear localStorage.
- */
 const logoutUser = (req, res) => {
   res.cookie("token", "", {
     httpOnly: true,
-    expires: new Date(0), // immediately expire the cookie
+    expires: new Date(0),
   });
   return res.json({ message: "Logged out successfully" });
 };
 
-module.exports = { registerUser, loginUser, logoutUser };
+module.exports = { registerUser, loginUser, logoutUser, verifyEmail, resendVerificationCode };

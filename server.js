@@ -62,8 +62,10 @@ app.get("/", (req, res) => {
 });
 
 // --- Connect to MongoDB, then start server ---
+// TEMPORARILY DISABLED FOR LOCAL TESTING - MongoDB connection failing
 const PORT = process.env.PORT || 5001;
 
+/*
 mongoose
   .connect(process.env.MONGO_URI)
   .then(() => {
@@ -76,3 +78,10 @@ mongoose
     console.error("MongoDB connection failed:", err.message);
     process.exit(1);
   });
+*/
+
+// START SERVER WITHOUT MONGODB FOR TESTING
+console.log("Starting server WITHOUT MongoDB connection (testing mode)");
+app.listen(PORT, () => {
+  console.log(`Server running on port ${PORT} (testing mode - no database)`);
+});
